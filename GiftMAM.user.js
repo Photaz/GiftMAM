@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GiftMAM
 // @namespace    https://github.com/Photaz/GiftMAM
-// @version      3.1.9.2
+// @version      3.2
 // @description  Gift Many A Mouse Reforged
 // @author       Photaz
 // @match        https://www.myanonamouse.net/*
@@ -97,6 +97,12 @@
         a.mam-invalid-user,
         a.mam-invalid-user span {
             text-decoration: line-through !important;
+        }
+        a.mam-optout-user,
+        a.mam-optout-user span {
+            color: #888e99 !important;
+            text-decoration: line-through !important;
+            opacity: 0.75;
         }
 
         #mam-gift-panel {
@@ -1119,10 +1125,101 @@
         }
     };
 
+    const PREFER_USERNAME_FOR_GIFT = true;
+
+    function isNumericId(val) {
+        return val !== null && val !== undefined && /^\d+$/.test(String(val).trim());
+    }
+
+    function parseProfileHref(href) {
+        if (!href) return { uid: null, username: null, isSelf: false };
+        const selfMatch = href.match(/\/u\/?(?:[?#].*)?$/);
+        const match = href.match(/\/u\/([^/?#]+)/);
+        if (!match) {
+            return { uid: null, username: null, isSelf: Boolean(selfMatch) };
+        }
+        let slug = '';
+        try {
+            slug = decodeURIComponent(match[1]).trim();
+        } catch (e) {
+            slug = match[1].trim();
+        }
+        if (!slug) return { uid: null, username: null, isSelf: true };
+        if (isNumericId(slug)) {
+            return { uid: slug, username: null, isSelf: false };
+        }
+        return { uid: null, username: slug, isSelf: false };
+    }
+
+    function resolveGiftTarget(userId, username = null) {
+        const cleanUid = (userId !== null && userId !== undefined) ? String(userId).trim() : '';
+        const cleanName = (username !== null && username !== undefined) ? String(username).trim() : '';
+        const hasValidName = cleanName && cleanName.toLowerCase() !== 'unknown' && cleanName.toLowerCase() !== 'user';
+        const hasValidUid = isNumericId(cleanUid);
+
+        if (PREFER_USERNAME_FOR_GIFT) {
+            return hasValidName ? cleanName : (hasValidUid ? cleanUid : '');
+        }
+        return hasValidUid ? cleanUid : (hasValidName ? cleanName : '');
+    }
+
     const Database = {
         key: 'mam_gift_history',
+        uidMapKey: 'mam_uid_name_map',
         cache: null,
+        uidMapCache: null,
         ttl: 15 * 24 * 60 * 60 * 1000, // 15 Days
+        loadUidMap() {
+            if (this.uidMapCache === null) {
+                try {
+                    this.uidMapCache = JSON.parse(GM_getValue(this.uidMapKey, '{}')) || {};
+                } catch (e) {
+                    this.uidMapCache = {};
+                }
+            }
+            return this.uidMapCache;
+        },
+        saveUidMap() {
+            if (this.uidMapCache !== null) {
+                GM_setValue(this.uidMapKey, JSON.stringify(this.uidMapCache));
+            }
+        },
+        registerUidMapping(pairs) {
+            if (!Array.isArray(pairs) || pairs.length === 0) return;
+            this.load();
+            const map = this.loadUidMap();
+            const now = Date.now();
+            let mapChanged = false;
+            let dbChanged = false;
+
+            pairs.forEach(({ uid, name }) => {
+                const cleanUid = (uid !== null && uid !== undefined) ? String(uid).trim() : '';
+                const cleanName = (name !== null && name !== undefined) ? String(name).trim() : '';
+                const normName = this.normalizeName(cleanName);
+                if (!isNumericId(cleanUid) || !normName || normName === 'unknown' || normName === 'user') return;
+
+                const existing = map[normName];
+                if (!existing || existing.uid !== cleanUid) {
+                    map[normName] = { uid: cleanUid, ts: now };
+                    mapChanged = true;
+                }
+
+                // Backfill exact-cased username into legacy if UID is already recorded in uids
+                if (Object.prototype.hasOwnProperty.call(this.cache.uids, cleanUid) && this.findCaseInsensitiveEntry(this.cache.legacy, cleanName) === null) {
+                    this.cache.legacy[cleanName] = this.cache.uids[cleanUid];
+                    dbChanged = true;
+                }
+            });
+
+            if (mapChanged) this.saveUidMap();
+            if (dbChanged) this.save();
+        },
+        resolveMappedUid(username) {
+            const norm = this.normalizeName(username);
+            if (!norm) return null;
+            const map = this.loadUidMap();
+            return map[norm]?.uid || null;
+        },
         load() {
             if (this.cache === null) {
                 const raw = GM_getValue(this.key);
@@ -1130,16 +1227,17 @@
                     let parsed = raw ? JSON.parse(raw) : {};
                     // Auto-migrate flat beta data to structured schema
                     if (!parsed.uids && !parsed.legacy && parsed.archived === undefined) {
-                        parsed = { uids: { ...parsed }, legacy: {}, invalid: {}, archived: 0 };
+                        parsed = { uids: { ...parsed }, legacy: {}, invalid: {}, optout: {}, archived: 0 };
                     }
                     this.cache = parsed;
                     // Ensure all keys exist
                     if (!this.cache.uids) this.cache.uids = {};
                     if (!this.cache.legacy) this.cache.legacy = {};
                     if (!this.cache.invalid) this.cache.invalid = {};
+                    if (!this.cache.optout) this.cache.optout = {};
                     if (typeof this.cache.archived !== 'number') this.cache.archived = 0;
                 } catch(e) {
-                    this.cache = { uids: {}, legacy: {}, invalid: {}, archived: 0 };
+                    this.cache = { uids: {}, legacy: {}, invalid: {}, optout: {}, archived: 0 };
                 }
             }
             return this.cache;
@@ -1148,32 +1246,143 @@
             GM_setValue(this.key, JSON.stringify(this.cache));
             window.dispatchEvent(new CustomEvent('mam-db-updated'));
         },
-        add(userId) {
+        normalizeName(name) {
+            return (typeof name === 'string') ? name.trim().toLowerCase() : '';
+        },
+        findCaseInsensitiveEntry(mapObj, targetName) {
+            const norm = this.normalizeName(targetName);
+            if (!norm || !mapObj) return null;
+            if (Object.prototype.hasOwnProperty.call(mapObj, nameOrExactKey(mapObj, norm))) {
+                return mapObj[nameOrExactKey(mapObj, norm)];
+            }
+            for (const [k, v] of Object.entries(mapObj)) {
+                if (k.toLowerCase() === norm) return v;
+            }
+            return null;
+        },
+        deleteCaseInsensitiveKeys(mapObj, targetName) {
+            const norm = this.normalizeName(targetName);
+            if (!norm || !mapObj) return false;
+            let removed = false;
+            for (const k of Object.keys(mapObj)) {
+                if (k.toLowerCase() === norm) {
+                    delete mapObj[k];
+                    removed = true;
+                }
+            }
+            return removed;
+        },
+        add(userId, username = null) {
             this.load();
-            if (userId) this.cache.uids[userId] = Date.now();
+            const now = Date.now();
+            const cleanUid = (userId !== null && userId !== undefined) ? String(userId).trim() : '';
+            const cleanName = (username !== null && username !== undefined) ? String(username).trim() : '';
+            const hasValidName = cleanName && cleanName.toLowerCase() !== 'unknown' && cleanName.toLowerCase() !== 'user';
+
+            if (isNumericId(cleanUid)) {
+                this.cache.uids[cleanUid] = now;
+            }
+            if (hasValidName) {
+                this.deleteCaseInsensitiveKeys(this.cache.legacy, cleanName);
+                this.cache.legacy[cleanName] = now;
+            } else if (cleanUid && !isNumericId(cleanUid)) {
+                this.deleteCaseInsensitiveKeys(this.cache.legacy, cleanUid);
+                this.cache.legacy[cleanUid] = now;
+            }
             this.save();
         },
-        addInvalid(userId) {
+        addInvalid(userId, username = null) {
             this.load();
-            if (userId) this.cache.invalid[userId] = Date.now();
+            const now = Date.now();
+            const cleanUid = (userId !== null && userId !== undefined) ? String(userId).trim() : '';
+            const cleanName = (username !== null && username !== undefined) ? String(username).trim() : '';
+            const hasValidName = cleanName && cleanName.toLowerCase() !== 'unknown' && cleanName.toLowerCase() !== 'user';
+
+            if (isNumericId(cleanUid)) {
+                this.cache.invalid[cleanUid] = now;
+            }
+            if (hasValidName) {
+                this.deleteCaseInsensitiveKeys(this.cache.invalid, cleanName);
+                this.cache.invalid[cleanName] = now;
+            } else if (cleanUid && !isNumericId(cleanUid)) {
+                this.deleteCaseInsensitiveKeys(this.cache.invalid, cleanUid);
+                this.cache.invalid[cleanUid] = now;
+            }
             this.save();
         },
-        removeInvalid(userId) {
+        removeInvalid(userId, username = null) {
             this.load();
-            if (userId && this.cache.invalid[userId]) {
-                delete this.cache.invalid[userId];
+            let changed = false;
+            const cleanUid = (userId !== null && userId !== undefined) ? String(userId).trim() : '';
+            const cleanName = (username !== null && username !== undefined) ? String(username).trim() : '';
+
+            if (cleanUid && Object.prototype.hasOwnProperty.call(this.cache.invalid, cleanUid)) {
+                delete this.cache.invalid[cleanUid];
+                changed = true;
+            }
+            if (cleanUid && this.deleteCaseInsensitiveKeys(this.cache.invalid, cleanUid)) {
+                changed = true;
+            }
+            if (cleanName && this.deleteCaseInsensitiveKeys(this.cache.invalid, cleanName)) {
+                changed = true;
+            }
+            if (changed) {
                 this.save();
             }
         },
+        addOptOut(userId, username = null) {
+            this.load();
+            const now = Date.now();
+            const cleanUid = (userId !== null && userId !== undefined) ? String(userId).trim() : '';
+            const cleanName = (username !== null && username !== undefined) ? String(username).trim() : '';
+            const hasValidName = cleanName && cleanName.toLowerCase() !== 'unknown' && cleanName.toLowerCase() !== 'user';
+
+            if (isNumericId(cleanUid)) {
+                this.cache.optout[cleanUid] = now;
+            }
+            if (hasValidName) {
+                this.deleteCaseInsensitiveKeys(this.cache.optout, cleanName);
+                this.cache.optout[cleanName] = now;
+            } else if (cleanUid && !isNumericId(cleanUid)) {
+                this.deleteCaseInsensitiveKeys(this.cache.optout, cleanUid);
+                this.cache.optout[cleanUid] = now;
+            }
+            this.save();
+        },
         has(userId, username = null) {
             this.load();
-            if (userId && this.cache.uids[userId]) return true;
-            if (username && this.cache.legacy[username.toLowerCase()]) return true;
+            const cleanUid = (userId !== null && userId !== undefined) ? String(userId).trim() : '';
+            const cleanName = (username !== null && username !== undefined) ? String(username).trim() : '';
+            const mappedUid = this.resolveMappedUid(cleanName || (!isNumericId(cleanUid) ? cleanUid : ''));
+
+            if (cleanUid && Object.prototype.hasOwnProperty.call(this.cache.uids, cleanUid)) return true;
+            if (mappedUid && Object.prototype.hasOwnProperty.call(this.cache.uids, mappedUid)) return true;
+            if (cleanUid && this.findCaseInsensitiveEntry(this.cache.legacy, cleanUid) !== null) return true;
+            if (cleanName && this.findCaseInsensitiveEntry(this.cache.legacy, cleanName) !== null) return true;
             return false;
         },
-        hasInvalid(userId) {
+        hasInvalid(userId, username = null) {
             this.load();
-            if (userId && this.cache.invalid[userId]) return true;
+            const cleanUid = (userId !== null && userId !== undefined) ? String(userId).trim() : '';
+            const cleanName = (username !== null && username !== undefined) ? String(username).trim() : '';
+            const mappedUid = this.resolveMappedUid(cleanName || (!isNumericId(cleanUid) ? cleanUid : ''));
+
+            if (cleanUid && Object.prototype.hasOwnProperty.call(this.cache.invalid, cleanUid)) return true;
+            if (mappedUid && Object.prototype.hasOwnProperty.call(this.cache.invalid, mappedUid)) return true;
+            if (cleanUid && this.findCaseInsensitiveEntry(this.cache.invalid, cleanUid) !== null) return true;
+            if (cleanName && this.findCaseInsensitiveEntry(this.cache.invalid, cleanName) !== null) return true;
+            return false;
+        },
+        hasOptOut(userId, username = null) {
+            this.load();
+            const cleanUid = (userId !== null && userId !== undefined) ? String(userId).trim() : '';
+            const cleanName = (username !== null && username !== undefined) ? String(username).trim() : '';
+            const mappedUid = this.resolveMappedUid(cleanName || (!isNumericId(cleanUid) ? cleanUid : ''));
+
+            if (cleanUid && Object.prototype.hasOwnProperty.call(this.cache.optout, cleanUid)) return true;
+            if (mappedUid && Object.prototype.hasOwnProperty.call(this.cache.optout, mappedUid)) return true;
+            if (cleanUid && this.findCaseInsensitiveEntry(this.cache.optout, cleanUid) !== null) return true;
+            if (cleanName && this.findCaseInsensitiveEntry(this.cache.optout, cleanName) !== null) return true;
             return false;
         },
         count() {
@@ -1199,11 +1408,22 @@
             checkPrune(this.cache.uids, true);
             checkPrune(this.cache.legacy, true);
             checkPrune(this.cache.invalid, false); // Don't count invalids towards lifetime gifts
+            checkPrune(this.cache.optout, false);  // Don't count opt-outs towards lifetime gifts
 
             if (changed) {
                 this.cache.archived += prunedCount;
                 this.save();
             }
+
+            const map = this.loadUidMap();
+            let mapChanged = false;
+            for (const [k, entry] of Object.entries(map)) {
+                if (!entry || (now - entry.ts > this.ttl)) {
+                    delete map[k];
+                    mapChanged = true;
+                }
+            }
+            if (mapChanged) this.saveUidMap();
         },
         exportData() {
             this.load();
@@ -1218,7 +1438,7 @@
                 if (parsed && parsed.db) {
                     let migrationCount = 0;
                     for (const [key, val] of Object.entries(parsed.db)) {
-                        this.cache.legacy[key.toLowerCase()] = typeof val === 'number' ? val : Date.now();
+                        this.cache.legacy[key] = typeof val === 'number' ? val : Date.now();
                         migrationCount++;
                     }
                     const parsedArchived = parseInt(parsed.archived, 10);
@@ -1234,6 +1454,7 @@
                     this.cache.uids = { ...this.cache.uids, ...parsed.data.uids };
                     this.cache.legacy = { ...this.cache.legacy, ...parsed.data.legacy };
                     this.cache.invalid = { ...this.cache.invalid, ...(parsed.data.invalid || {}) };
+                    this.cache.optout = { ...this.cache.optout, ...(parsed.data.optout || {}) };
                     const parsedArchived = parseInt(parsed.data.archived, 10);
                     if (!isNaN(parsedArchived)) {
                         this.cache.archived += parsedArchived;
@@ -1248,6 +1469,10 @@
             }
         }
     };
+
+    function nameOrExactKey(mapObj, norm) {
+        return Object.keys(mapObj).find(k => k.toLowerCase() === norm) || norm;
+    }
 
     // Prune stale records on initialization
     Database.prune();
@@ -1344,20 +1569,54 @@
             return window.location.pathname === '/newUsers.php' ? 'mam_queue_full' : 'mam_queue_widget';
         },
 
+        normalizeUserEntry(raw) {
+            if (!raw) return null;
+            const rawVal = (raw.id !== null && raw.id !== undefined) ? String(raw.id).trim() : '';
+            const rawName = (raw.name !== null && raw.name !== undefined) ? String(raw.name).trim() : '';
+            const parsedHref = parseProfileHref(raw.href || '');
+
+            const uid = isNumericId(rawVal) ? rawVal : (parsedHref.uid || null);
+            let name = rawName;
+            if (!name || name.toLowerCase() === 'unknown') {
+                name = parsedHref.username || (!isNumericId(rawVal) && rawVal ? rawVal : 'Unknown');
+            }
+
+            const key = (name && name.toLowerCase() !== 'unknown')
+                ? name.toLowerCase()
+                : (uid ? `uid:${uid}` : rawVal.toLowerCase());
+
+            if (!key) return null;
+
+            return {
+                id: uid || (!isNumericId(rawVal) && rawVal ? rawVal : name),
+                uid: uid,
+                name: name,
+                _key: key
+            };
+        },
+
         async loadAndMerge(newTargets, isRefresh = false) {
             const key = this.getStorageKey();
             const previousCount = this.users.length;
 
             const uniqueMap = new Map();
             // Map naturally maintains DOM insertion order, ensuring top-to-bottom processing
-            newTargets.forEach(u => {
-                if (u && u.id) uniqueMap.set(u.id.toString(), u);
+            newTargets.forEach(raw => {
+                const u = this.normalizeUserEntry(raw);
+                if (u && u._key) uniqueMap.set(u._key, u);
             });
 
             let uniqueUsers = Array.from(uniqueMap.values());
 
-            // Filter out users already in the GiftMAM database or marked invalid
-            this.users = uniqueUsers.filter(u => !Database.has(u.id, u.name) && !Database.hasInvalid(u.id));
+            // Sync any known UID <-> Username pairs into local map without server requests
+            Database.registerUidMapping(uniqueUsers.filter(u => u.uid && u.name).map(u => ({ uid: u.uid, name: u.name })));
+
+            // Filter out users already in the GiftMAM database, marked invalid, or opted out
+            this.users = uniqueUsers.filter(u =>
+                !Database.has(u.uid || u.id, u.name) &&
+                !Database.hasInvalid(u.uid || u.id, u.name) &&
+                !Database.hasOptOut(u.uid || u.id, u.name)
+            );
 
             // Overwrite cache entirely with the live DOM state, dropping stale/missed users
             GM_setValue(key, JSON.stringify(this.users));
@@ -1383,20 +1642,30 @@
                 const inputs = document.querySelectorAll('input[name="sendGiftTo[]"]');
                 foundUsers = Array.from(inputs).map(input => {
                     const link = input.parentElement.querySelector('a');
-                    return { id: input.value, name: link ? link.innerText.trim().split(' ')[0] : 'Unknown' };
-                }).filter(u => u.id);
+                    return {
+                        id: input.value,
+                        href: link ? link.getAttribute('href') : '',
+                        name: link ? link.innerText.trim().split(' ')[0] : 'Unknown'
+                    };
+                }).filter(u => u.id || u.name);
             } else if (path === '/' || path === '/index.php') {
                 const links = document.querySelectorAll('#newestMembers a[href^="/u/"]');
                 foundUsers = Array.from(links).map(a => {
                     const href = a.getAttribute('href');
-                    return { id: href ? href.split('/u/')[1] : null, name: a.innerText.trim().split(' ')[0] };
-                }).filter(u => u.id).reverse();
+                    return {
+                        id: href,
+                        href: href,
+                        name: a.innerText.trim().split(' ')[0]
+                    };
+                }).filter(u => u.href || u.name).reverse();
             } else {
                 // On secondary pages, hydrate the widget queue from memory so the UI isn't blank
                 const cached = GM_getValue('mam_queue_widget');
                 if (cached) {
                     try {
-                        this.users = JSON.parse(cached).filter(u => !Database.has(u.id, u.name));
+                        this.users = JSON.parse(cached)
+                            .map(u => this.normalizeUserEntry(u))
+                            .filter(u => u && !Database.has(u.uid || u.id, u.name) && !Database.hasInvalid(u.uid || u.id, u.name) && !Database.hasOptOut(u.uid || u.id, u.name));
                         updateStatsCount();
                     } catch(e) {}
                 }
@@ -1431,16 +1700,42 @@
         },
         markGiftedUI() {
             const links = document.querySelectorAll('.blockBodyCon.left a[href^="/u/"], #newestMembers a[href^="/u/"]');
+            const discoveredPairs = [];
             links.forEach(link => {
-                const id = link.getAttribute('href').split('/u/')[1];
-                const name = link.innerText.trim().split(' ')[0];
-                if (id) {
-                    if (Database.has(id, name)) {
+                const parsed = parseProfileHref(link.getAttribute('href'));
+                const label = link.closest('label');
+                const checkbox = label
+                    ? label.querySelector('input[name="sendGiftTo[]"]')
+                    : link.parentElement?.querySelector('input[name="sendGiftTo[]"]');
+                const cbVal = checkbox ? checkbox.value.trim() : '';
+                const uid = parsed.uid || (isNumericId(cbVal) ? cbVal : null);
+                const name = link.innerText.trim().split(' ')[0] || parsed.username || (!isNumericId(cbVal) ? cbVal : '') || '';
+                if (uid && name) discoveredPairs.push({ uid, name });
+            });
+            if (discoveredPairs.length > 0) {
+                Database.registerUidMapping(discoveredPairs);
+            }
+
+            links.forEach(link => {
+                const parsed = parseProfileHref(link.getAttribute('href'));
+                const label = link.closest('label');
+                const checkbox = label
+                    ? label.querySelector('input[name="sendGiftTo[]"]')
+                    : link.parentElement?.querySelector('input[name="sendGiftTo[]"]');
+                const cbVal = checkbox ? checkbox.value.trim() : '';
+                const uid = parsed.uid || (isNumericId(cbVal) ? cbVal : null);
+                const name = link.innerText.trim().split(' ')[0] || parsed.username || (!isNumericId(cbVal) ? cbVal : '') || '';
+                const lookupId = uid || parsed.username || cbVal || '';
+                if (lookupId || name) {
+                    if (Database.has(lookupId, name)) {
                         link.classList.add('mam-gifted-user');
-                        link.classList.remove('mam-invalid-user');
-                    } else if (Database.hasInvalid(id)) {
+                        link.classList.remove('mam-invalid-user', 'mam-optout-user');
+                    } else if (Database.hasOptOut(lookupId, name)) {
+                        link.classList.add('mam-optout-user');
+                        link.classList.remove('mam-gifted-user', 'mam-invalid-user');
+                    } else if (Database.hasInvalid(lookupId, name)) {
                         link.classList.add('mam-invalid-user');
-                        link.classList.remove('mam-gifted-user');
+                        link.classList.remove('mam-gifted-user', 'mam-optout-user');
                     }
                 }
             });
@@ -1458,10 +1753,14 @@
                     const doc = parser.parseFromString(htmlText, 'text/html');
 
                     const userLabels = doc.querySelectorAll('input[name="sendGiftTo[]"]');
-                    let foundUsers = Array.from(userLabels).map(input => ({
-                        id: input.value,
-                        name: input.nextElementSibling ? input.nextElementSibling.innerText.trim() : 'Unknown'
-                    })).filter(u => u.id);
+                    let foundUsers = Array.from(userLabels).map(input => {
+                        const link = input.parentElement ? input.parentElement.querySelector('a') : input.nextElementSibling;
+                        return {
+                            id: input.value,
+                            href: link ? link.getAttribute('href') : '',
+                            name: link ? link.innerText.trim() : 'Unknown'
+                        };
+                    }).filter(u => u.id || u.name);
 
                     const siteContainer = document.querySelector('.blockBodyCon.left');
                     const newContainer = doc.querySelector('.blockBodyCon.left');
@@ -1488,10 +1787,11 @@
                     let foundUsers = Array.from(links).map(a => {
                         const href = a.getAttribute('href');
                         return {
-                            id: href ? href.split('/u/')[1] : null,
+                            id: href,
+                            href: href,
                             name: a.innerText.trim()
                         };
-                    }).filter(u => u.id).reverse();
+                    }).filter(u => u.href || u.name).reverse();
 
                     const siteContainer = document.getElementById('newestMembers');
                     if (siteContainer) {
@@ -1686,9 +1986,16 @@
             StateManager.broadcast('LEADER_CLAIM', { running: true });
             WakeLock.acquire();
 
-            // Ensure no duplicate IDs exist in the active queue array before running
-            const uniqueTargets = Array.from(new Map(targets.map(u => [u.id, u])).values());
-            const safeTargets = uniqueTargets.filter(u => !Database.has(u.id, u.name) && !Database.hasInvalid(u.id));
+            // Ensure no duplicate targets exist in the active queue array before running
+            const uniqueTargets = Array.from(new Map(targets.map(u => {
+                const norm = QueueManager.normalizeUserEntry(u);
+                return [norm ? norm._key : u.id, norm || u];
+            })).values());
+            const safeTargets = uniqueTargets.filter(u =>
+                !Database.has(u.uid || u.id, u.name) &&
+                !Database.hasInvalid(u.uid || u.id, u.name) &&
+                !Database.hasOptOut(u.uid || u.id, u.name)
+            );
 
             if (safeTargets.length === 0) {
                 Logger.log("All targets already gifted. Aborting.");
@@ -1735,7 +2042,8 @@
                     let giftAmount = StateManager.state.config.giftAmount;
                     if (giftAmount === 'Max') giftAmount = '1000'; // Default max fallback for direct calls
 
-                    const url = `/json/bonusBuy.php?spendtype=gift&amount=${giftAmount}&giftTo=${user.id}`;
+                    const giftTarget = resolveGiftTarget(user.uid || user.id, user.name);
+                    const url = `/json/bonusBuy.php?spendtype=gift&amount=${giftAmount}&giftTo=${encodeURIComponent(giftTarget)}`;
 
                     const res = await fetch(url, {
                         headers: { 'Accept': 'application/json, text/javascript, */*; q=0.01' }
@@ -1774,12 +2082,24 @@
                             DailyTracker.setCapReached();
                             abortReason = `${logIcon('stop', 13)} Server daily limit reached.`;
                             break;
+                        } else if (errStr.includes("not currently accepting points")) {
+                            // Mark as Opted Out (strikethrough + distinct muted slate color; not reset on profile visit)
+                            Logger.log(`${logIcon('error', 13)} ${user.name}: Not accepting gifts`);
+                            Database.addOptOut(user.uid || user.id, user.name);
+                            QueueManager.markGiftedUI();
+                            QueueManager.users = QueueManager.users.filter(u => (u._key || u.name.toLowerCase()) !== (user._key || user.name.toLowerCase()));
+                            updateStatsCount();
+
+                            const pct = Math.round(((i + 1) / safeTargets.length) * 100);
+                            StateManager.state.progress = pct;
+                            StateManager.updateProgressBar(pct);
+                            continue;
                         } else if (errStr.includes("invalid") || errStr.includes("disabled") || errStr.includes("not found") || errStr.includes("does not exist")) {
                             // Mark as Invalid
                             Logger.log(`${logIcon('error', 13)} ${user.name}: Invalid/Disabled`);
-                            Database.addInvalid(user.id);
+                            Database.addInvalid(user.uid || user.id, user.name);
                             QueueManager.markGiftedUI();
-                            QueueManager.users = QueueManager.users.filter(u => u.id !== user.id);
+                            QueueManager.users = QueueManager.users.filter(u => (u._key || u.name.toLowerCase()) !== (user._key || user.name.toLowerCase()));
                             updateStatsCount();
 
                             const pct = Math.round(((i + 1) / safeTargets.length) * 100);
@@ -1789,9 +2109,9 @@
                         } else if (errStr.includes("daily cap")) {
                             // Quiet Adoption (Skip)
                             Logger.log(`${logIcon('error', 13)} ${user.name}: ${data.error} (Adopted)`);
-                            Database.add(user.id, user.name);
+                            Database.add(user.uid || user.id, user.name);
                             QueueManager.markGiftedUI();
-                            QueueManager.users = QueueManager.users.filter(u => u.id !== user.id);
+                            QueueManager.users = QueueManager.users.filter(u => (u._key || u.name.toLowerCase()) !== (user._key || user.name.toLowerCase()));
                             updateStatsCount();
 
                             const pct = Math.round(((i + 1) / safeTargets.length) * 100);
@@ -1813,9 +2133,9 @@
                         StateManager.updateBP(StateManager.state.currentBP - amt);
                     }
 
-                    Database.add(user.id, user.name);
+                    Database.add(user.uid || user.id, user.name);
                     QueueManager.markGiftedUI();
-                    QueueManager.users = QueueManager.users.filter(u => u.id !== user.id);
+                    QueueManager.users = QueueManager.users.filter(u => (u._key || u.name.toLowerCase()) !== (user._key || user.name.toLowerCase()));
                     updateStatsCount();
 
                     const pct = Math.round(((i + 1) / safeTargets.length) * 100);
@@ -2073,11 +2393,12 @@
                 } else if (child.tagName === 'SPAN' && child.style.color === 'green') {
                     currentReward = child.textContent.trim(); // "100GB", "50GB", "30GB"
                 } else if (child.tagName === 'A' && child.getAttribute('href')?.startsWith('/u/')) {
-                    const hrefUid = child.getAttribute('href').split('/u/')[1];
+                    const parsedHref = parseProfileHref(child.getAttribute('href'));
+                    const hrefSlug = parsedHref.uid || parsedHref.username || '';
                     const winnerName = child.textContent.trim();
 
-                    const isMatch = (myUid && hrefUid === myUid) ||
-                                    (myUsername && winnerName.toLowerCase() === myUsername.toLowerCase());
+                    const isMatch = (myUid && hrefSlug === myUid) ||
+                                    (myUsername && (winnerName.toLowerCase() === myUsername.toLowerCase() || hrefSlug.toLowerCase() === myUsername.toLowerCase()));
 
                     if (isMatch) {
                         wonTier = currentTier;
@@ -2146,7 +2467,7 @@
 
             // Wire Crown anchor dynamically to own profile URL
             const myInfoLink = document.querySelector('li.myInfo a[href*="/u/"]');
-            const myProfileUrl = myInfoLink ? myInfoLink.getAttribute('href') : (StateManager.myUid ? `/u/${StateManager.myUid}` : '#');
+            const myProfileUrl = myInfoLink ? myInfoLink.getAttribute('href') : '/u/';
             if (vipBtn) vipBtn.href = myProfileUrl;
 
             if (vBtn) vBtn.addEventListener('click', () => {
@@ -2221,8 +2542,19 @@
             if (vipBtn) {
                 const isEnabled = StateManager.state.config.storeAutomations.includes('VIP');
                 const nextAlert = parseInt(GM_getValue('mam_vip_next_alert', '0'), 10);
+                const vipExp = parseInt(GM_getValue('mam_vip_expiration', '0'), 10);
 
-                if (isEnabled && (nextAlert === 0 || now >= nextAlert)) {
+                const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+                const alertLeadBufferMs = 1 * 24 * 60 * 60 * 1000; // ~8 days remaining (1d before 7d min room)
+                const remainingVipMs = vipExp > 0 ? (vipExp - now) : null;
+
+                const isInRenewalWindow = remainingVipMs === null
+                    ? true
+                    : (remainingVipMs <= (sevenDaysMs + alertLeadBufferMs));
+
+                const isSnoozeCleared = nextAlert === 0 || now >= nextAlert;
+
+                if (isEnabled && isInRenewalWindow && isSnoozeCleared) {
                     vipBtn.style.display = 'inline-block';
                     vipBtn.title = "Renew VIP (Click to open profile & renew)";
                 } else {
@@ -3147,14 +3479,23 @@
         init() {
             if (!window.location.pathname.startsWith('/u/')) return;
 
-            const uidMatch = window.location.pathname.match(/\/u\/(\d+)/) || (document.querySelector('input[name="uid"]') && [null, document.querySelector('input[name="uid"]').value]);
-            const targetUid = uidMatch ? uidMatch[1] : null;
+            const parsedPath = parseProfileHref(window.location.pathname);
+            const uidInput = document.querySelector('input[name="uid"]');
+            const targetUid = parsedPath.uid || (uidInput && uidInput.value ? uidInput.value.trim() : null);
+            const targetUsername = parsedPath.username || null;
             const myUid = StateManager.myUid;
+            const myUsername = StateManager.myUsername;
 
             // Strict Self Check: Scrape VIP expiration table row ONLY on own profile if VIP alerts are enabled
             const isVipAlertEnabled = StateManager.state.config.storeAutomations.includes('VIP');
+            const isSelfProfile = Boolean(
+                parsedPath.isSelf ||
+                (myUid && targetUid && String(myUid) === String(targetUid)) ||
+                (myUsername && targetUsername && targetUsername.toLowerCase() === myUsername.toLowerCase()) ||
+                (myUsername && parsedPath.username && parsedPath.username.toLowerCase() === myUsername.toLowerCase())
+            );
 
-            if (isVipAlertEnabled && myUid && targetUid && String(myUid) === String(targetUid)) {
+            if (isVipAlertEnabled && isSelfProfile) {
                 const sendLog = (icon, text) => {
                     Logger.log(`${logIcon(icon, 13)} ${text}`);
                     StateManager.broadcast('LOGGER_SYNC', { icon, msg: text });
@@ -3237,16 +3578,16 @@
                 }
             }
 
-            const uid = targetUid;
+            const lookupId = targetUid || targetUsername;
 
             // 1. Revalidation: If user is marked invalid but is no longer disabled on-page, un-disable them
-            if (uid && Database.hasInvalid(uid)) {
+            if ((lookupId || targetUsername) && Database.hasInvalid(lookupId, targetUsername)) {
                 const disabledImg = document.querySelector('img[src*="disabledbig.gif"]');
                 const disabledText = document.body.textContent.includes('This account has been disabled');
 
                 if (!disabledImg && !disabledText) {
-                    Database.removeInvalid(uid);
-                    Logger.log(`${logIcon('refresh', 13)} UID ${uid} reinstated. Removed from invalid list.`);
+                    Database.removeInvalid(lookupId, targetUsername);
+                    Logger.log(`${logIcon('refresh', 13)} ${targetUsername || `UID ${lookupId}`} reinstated. Removed from invalid list.`);
                 }
             }
 
@@ -3261,8 +3602,10 @@
                     e.preventDefault();
                     e.stopImmediatePropagation();
 
-                    const targetUid = giftIdInput.value;
-                    const targetName = giftUserInput ? giftUserInput.value : 'User';
+                    const rawGiftId = giftIdInput.value ? giftIdInput.value.trim() : '';
+                    const giftUid = isNumericId(rawGiftId) ? rawGiftId : targetUid;
+                    const targetName = (giftUserInput && giftUserInput.value.trim()) ? giftUserInput.value.trim() : (targetUsername || rawGiftId || 'User');
+                    const giftParam = resolveGiftTarget(giftUid || rawGiftId, targetName);
                     const amount = bonusGiftInput ? (parseInt(bonusGiftInput.value, 10) || 100) : 100;
 
                     if (!DailyTracker.canGiftManual()) {
@@ -3272,7 +3615,7 @@
 
                     try {
                         await Engine.enforceRateLimit(2000);
-                        const resp = await fetch(`/json/bonusBuy.php?spendtype=gift&amount=${amount}&giftTo=${targetUid}`);
+                        const resp = await fetch(`/json/bonusBuy.php?spendtype=gift&amount=${amount}&giftTo=${encodeURIComponent(giftParam)}`);
                         const data = await resp.json();
                         Engine.lastApiCall = Date.now();
 
@@ -3285,8 +3628,12 @@
                             }
 
                             // Cross-reference with active queue: mark gifted and prune
-                            Database.add(targetUid, targetName);
-                            QueueManager.users = QueueManager.users.filter(u => u.id !== targetUid);
+                            Database.add(giftUid || rawGiftId, targetName);
+                            QueueManager.users = QueueManager.users.filter(u => {
+                                const sameUid = giftUid && u.uid && String(u.uid) === String(giftUid);
+                                const sameName = targetName && u.name && u.name.toLowerCase() === targetName.toLowerCase();
+                                return !sameUid && !sameName;
+                            });
                             QueueManager.markGiftedUI();
                             updateStatsCount();
 
@@ -3602,8 +3949,10 @@
                     }
                 }, 4000);
             } else if (btnWipe.textContent === 'Sure?') {
-                GM_setValue(Database.key, JSON.stringify({ uids: {}, legacy: {}, invalid: {}, archived: 0 }));
-                Database.cache = { uids: {}, legacy: {}, invalid: {}, archived: 0 };
+                GM_setValue(Database.key, JSON.stringify({ uids: {}, legacy: {}, invalid: {}, optout: {}, archived: 0 }));
+                Database.cache = { uids: {}, legacy: {}, invalid: {}, optout: {}, archived: 0 };
+                GM_setValue(Database.uidMapKey, '{}');
+                Database.uidMapCache = {};
                 window.dispatchEvent(new CustomEvent('mam-db-updated'));
                 QueueManager.markGiftedUI();
 
