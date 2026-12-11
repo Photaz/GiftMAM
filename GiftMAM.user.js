@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         GiftMAM
 // @namespace    https://github.com/Photaz/GiftMAM
-// @version      3.2
+// @version      3.2.2
 // @description  Gift Many A Mouse Reforged
 // @author       Photaz
 // @match        https://www.myanonamouse.net/*
@@ -892,12 +892,16 @@
             this.state.config.supportLinks = stored.supportLinks === true || stored.supportLinks === 'Blend';
 
             // Scrape self profile identity from top navigation
-            const myInfoLink = document.querySelector('li.myInfo a[href*="/u/"]');
+            const myInfoLink = document.querySelector('li.myInfo a[href*="/user/"], li.myInfo a[href*="/u/"]');
             if (myInfoLink) {
-                const uidMatch = myInfoLink.getAttribute('href').match(/\/u\/(\d+)/);
-                if (uidMatch) {
-                    this.myUid = uidMatch[1];
+                const parsedSelf = parseProfileHref(myInfoLink.getAttribute('href'));
+                if (parsedSelf.uid) {
+                    this.myUid = parsedSelf.uid;
                     GM_setValue('mam_my_uid', this.myUid);
+                }
+                if (parsedSelf.username && !this.myUsername) {
+                    this.myUsername = parsedSelf.username;
+                    GM_setValue('mam_my_username', this.myUsername);
                 }
             } else {
                 this.myUid = GM_getValue('mam_my_uid', null);
@@ -1133,8 +1137,8 @@
 
     function parseProfileHref(href) {
         if (!href) return { uid: null, username: null, isSelf: false };
-        const selfMatch = href.match(/\/u\/?(?:[?#].*)?$/);
-        const match = href.match(/\/u\/([^/?#]+)/);
+        const selfMatch = href.match(/\/(?:user|u)\/?(?:[?#].*)?$/);
+        const match = href.match(/\/(?:user|u)\/([^/?#]+)/);
         if (!match) {
             return { uid: null, username: null, isSelf: Boolean(selfMatch) };
         }
@@ -1639,17 +1643,21 @@
             let foundUsers = [];
 
             if (path === '/newUsers.php') {
-                const inputs = document.querySelectorAll('input[name="sendGiftTo[]"]');
-                foundUsers = Array.from(inputs).map(input => {
-                    const link = input.parentElement.querySelector('a');
+                const links = document.querySelectorAll('.blockBodyCon.left a[href*="/user/"], .blockBodyCon.left a[href*="/u/"]');
+                foundUsers = Array.from(links).map(link => {
+                    const label = link.closest('label');
+                    const input = label
+                        ? label.querySelector('input[name="sendGiftTo[]"]')
+                        : link.parentElement?.querySelector('input[name="sendGiftTo[]"]');
+                    const href = link.getAttribute('href') || '';
                     return {
-                        id: input.value,
-                        href: link ? link.getAttribute('href') : '',
-                        name: link ? link.innerText.trim().split(' ')[0] : 'Unknown'
+                        id: input ? input.value : href,
+                        href: href,
+                        name: link.innerText.trim().split(' ')[0] || 'Unknown'
                     };
                 }).filter(u => u.id || u.name);
             } else if (path === '/' || path === '/index.php') {
-                const links = document.querySelectorAll('#newestMembers a[href^="/u/"]');
+                const links = document.querySelectorAll('#newestMembers a[href*="/user/"], #newestMembers a[href*="/u/"]');
                 foundUsers = Array.from(links).map(a => {
                     const href = a.getAttribute('href');
                     return {
@@ -1699,7 +1707,7 @@
             }
         },
         markGiftedUI() {
-            const links = document.querySelectorAll('.blockBodyCon.left a[href^="/u/"], #newestMembers a[href^="/u/"]');
+            const links = document.querySelectorAll('.blockBodyCon.left a[href*="/user/"], .blockBodyCon.left a[href*="/u/"], #newestMembers a[href*="/user/"], #newestMembers a[href*="/u/"]');
             const discoveredPairs = [];
             links.forEach(link => {
                 const parsed = parseProfileHref(link.getAttribute('href'));
@@ -1752,13 +1760,17 @@
                     const parser = new DOMParser();
                     const doc = parser.parseFromString(htmlText, 'text/html');
 
-                    const userLabels = doc.querySelectorAll('input[name="sendGiftTo[]"]');
-                    let foundUsers = Array.from(userLabels).map(input => {
-                        const link = input.parentElement ? input.parentElement.querySelector('a') : input.nextElementSibling;
+                    const userLinks = doc.querySelectorAll('.blockBodyCon.left a[href*="/user/"], .blockBodyCon.left a[href*="/u/"]');
+                    let foundUsers = Array.from(userLinks).map(link => {
+                        const label = link.closest('label');
+                        const input = label
+                            ? label.querySelector('input[name="sendGiftTo[]"]')
+                            : link.parentElement?.querySelector('input[name="sendGiftTo[]"]');
+                        const href = link.getAttribute('href') || '';
                         return {
-                            id: input.value,
-                            href: link ? link.getAttribute('href') : '',
-                            name: link ? link.innerText.trim() : 'Unknown'
+                            id: input ? input.value : href,
+                            href: href,
+                            name: link.innerText.trim().split(' ')[0] || 'Unknown'
                         };
                     }).filter(u => u.id || u.name);
 
@@ -2392,7 +2404,7 @@
                     currentTier = child.textContent.trim(); // "FIRST PLACE", "SECOND PLACE", "THIRD PLACE"
                 } else if (child.tagName === 'SPAN' && child.style.color === 'green') {
                     currentReward = child.textContent.trim(); // "100GB", "50GB", "30GB"
-                } else if (child.tagName === 'A' && child.getAttribute('href')?.startsWith('/u/')) {
+                } else if (child.tagName === 'A' && /^\/(?:user|u)\//.test(child.getAttribute('href') || '')) {
                     const parsedHref = parseProfileHref(child.getAttribute('href'));
                     const hrefSlug = parsedHref.uid || parsedHref.username || '';
                     const winnerName = child.textContent.trim();
@@ -2466,7 +2478,7 @@
             const vipBtn = document.getElementById('btn-vip-alert');
 
             // Wire Crown anchor dynamically to own profile URL
-            const myInfoLink = document.querySelector('li.myInfo a[href*="/u/"]');
+            const myInfoLink = document.querySelector('li.myInfo a[href*="/user/"], li.myInfo a[href*="/u/"]');
             const myProfileUrl = myInfoLink ? myInfoLink.getAttribute('href') : '/u/';
             if (vipBtn) vipBtn.href = myProfileUrl;
 
@@ -2705,7 +2717,7 @@
                 const username = usernameSpan ? usernameSpan.textContent.trim() : "User";
                 if (usernameSpan && !usernameSpan.parentElement.matches('a')) {
                     const userLink = document.createElement('a');
-                    userLink.href = `/u/${uid}`;
+                    userLink.href = username && username !== 'User' ? `/user/${encodeURIComponent(username)}` : `/u/${uid}`;
                     userLink.target = "_blank";
                     userLink.style.textDecoration = "none";
                     usernameSpan.replaceWith(userLink);
@@ -2848,7 +2860,7 @@
         removeButtons() {
             document.querySelectorAll('.mam-verify-btn').forEach(btn => btn.remove());
             // Optionally strip blue coloring if disabled
-            document.querySelectorAll('td.colhead[data-pid] a[href^="/u/"]').forEach(a => {
+            document.querySelectorAll('td.colhead[data-pid] a[href*="/user/"], td.colhead[data-pid] a[href*="/u/"]').forEach(a => {
                 if (a.style.color === 'rgb(94, 185, 255)' || a.style.color === '#5EB9FF') {
                     a.style.removeProperty('color');
                     a.style.removeProperty('font-weight');
@@ -2863,7 +2875,7 @@
 
                 // Paint the author's username blue if already gifted
                 if (ThreadDB.isGifted(pid)) {
-                    const authorLink = td.closest('.coltable').querySelector('td.colhead[data-pid] a[href^="/u/"]');
+                    const authorLink = td.closest('.coltable').querySelector('td.colhead[data-pid] a[href*="/user/"], td.colhead[data-pid] a[href*="/u/"]');
                     if (authorLink) {
                         authorLink.style.setProperty('color', '#5EB9FF', 'important');
                         authorLink.style.fontWeight = 'bold';
@@ -2897,14 +2909,20 @@
 
             const postTd = document.getElementById(`postID${pid}`);
             const headerTd = document.querySelector(`td[data-pid="${pid}"]`);
-            const authorLink = headerTd ? headerTd.querySelector('a[href^="/u/"]') : null;
+            const authorLink = headerTd ? headerTd.querySelector('a[href*="/user/"], a[href*="/u/"]') : null;
 
             if (!postTd || !authorLink) {
                 this.setResult(btn, icons.error, "Failed to parse author or post body.");
                 return;
             }
 
-            const authorUid = authorLink.getAttribute('href').split('/u/')[1];
+            const parsedAuthor = parseProfileHref(authorLink.getAttribute('href'));
+            const pmReceiverMatch = headerTd.closest('tr')?.querySelector('td.row2 a[href*="receiver="]')?.href.match(/receiver=(\d+)/);
+            const authorUid = parsedAuthor.uid || (pmReceiverMatch ? pmReceiverMatch[1] : null);
+            if (!authorUid) {
+                this.setResult(btn, icons.error, "Failed to resolve author UID.");
+                return;
+            }
             const links = postTd.querySelectorAll('a[href*="/t/"]');
             const ids = new Set();
 
@@ -3025,7 +3043,7 @@
         },
         removeButtons() {
             document.querySelectorAll('.mam-verify-1st-btn').forEach(btn => btn.remove());
-            document.querySelectorAll('td.colhead[data-pid] a[href^="/u/"]').forEach(a => {
+            document.querySelectorAll('td.colhead[data-pid] a[href*="/user/"], td.colhead[data-pid] a[href*="/u/"]').forEach(a => {
                 if (a.style.color === 'rgb(94, 185, 255)' || a.style.color === '#5EB9FF') {
                     a.style.removeProperty('color');
                     a.style.removeProperty('font-weight');
@@ -3039,7 +3057,7 @@
                 if (!giftContainer) return;
 
                 if (ThreadDB.isThanked(pid)) {
-                    const authorLink = td.closest('.coltable').querySelector('td.colhead[data-pid] a[href^="/u/"]');
+                    const authorLink = td.closest('.coltable').querySelector('td.colhead[data-pid] a[href*="/user/"], td.colhead[data-pid] a[href*="/u/"]');
                     if (authorLink) {
                         authorLink.style.setProperty('color', '#5EB9FF', 'important');
                         authorLink.style.fontWeight = 'bold';
@@ -3076,14 +3094,20 @@
 
             const postTd = document.getElementById(`postID${pid}`);
             const headerTd = document.querySelector(`td[data-pid="${pid}"]`);
-            const authorLink = headerTd ? headerTd.querySelector('a[href^="/u/"]') : null;
+            const authorLink = headerTd ? headerTd.querySelector('a[href*="/user/"], a[href*="/u/"]') : null;
 
             if (!postTd || !authorLink) {
                 this.setResult(btn, icons.error, "Failed to parse author or post.");
                 return;
             }
 
-            const authorUid = authorLink.getAttribute('href').split('/u/')[1];
+            const parsedAuthor = parseProfileHref(authorLink.getAttribute('href'));
+            const pmReceiverMatch = headerTd.closest('tr')?.querySelector('td.row2 a[href*="receiver="]')?.href.match(/receiver=(\d+)/);
+            const authorUid = parsedAuthor.uid || (pmReceiverMatch ? pmReceiverMatch[1] : null);
+            if (!authorUid) {
+                this.setResult(btn, icons.error, "Failed to resolve author UID.");
+                return;
+            }
 
             const aTags = postTd.querySelectorAll('a[href*="/t/"]');
             let claimedTid = null;
@@ -3227,7 +3251,7 @@
                     if (!targetTid) return alert("Could not locate Torrent ID in post.");
 
                     const headerTd = document.querySelector(`td[data-pid="${pid}"]`);
-                    const authorLink = headerTd ? headerTd.querySelector('a[href^="/u/"]') : null;
+                    const authorLink = headerTd ? headerTd.querySelector('a[href*="/user/"], a[href*="/u/"]') : null;
                     const username = authorLink ? authorLink.textContent.trim() : "User";
 
                     const amountStr = window.prompt(`Enter Points to send ${username} via Torrent Thanks (Must be multiple of 50):`, "5000");
@@ -3387,7 +3411,7 @@
 
                                 if (window.location.pathname.startsWith('/f/t/57795') && postPid) {
                                     ThreadDB.markGifted(postPid);
-                                    const authorLink = pmLink.closest('.coltable').querySelector('td.colhead[data-pid] a[href^="/u/"]');
+                                    const authorLink = pmLink.closest('.coltable').querySelector('td.colhead[data-pid] a[href*="/user/"], td.colhead[data-pid] a[href*="/u/"]');
                                     if (authorLink) {
                                         authorLink.style.setProperty('color', '#5EB9FF', 'important');
                                         authorLink.style.fontWeight = 'bold';
@@ -3477,7 +3501,7 @@
 
     const UserPageManager = {
         init() {
-            if (!window.location.pathname.startsWith('/u/')) return;
+            if (!/^\/(?:user|u)(?:\/|$)/.test(window.location.pathname)) return;
 
             const parsedPath = parseProfileHref(window.location.pathname);
             const uidInput = document.querySelector('input[name="uid"]');
@@ -3712,6 +3736,7 @@
 
     // Killswitch Gate: Terminate execution before mounting systems if remote disabled flag is active
     if (await KillSwitch.check()) return;
+    if (document.getElementById('mam-gift-panel')) return;
 
     const panel = document.createElement('div');
     panel.id = 'mam-gift-panel';
